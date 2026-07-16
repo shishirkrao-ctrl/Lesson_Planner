@@ -2,9 +2,76 @@ import streamlit as st
 import pandas as pd
 import tempfile
 import os
+import math
 
 from Extractor import generate_syllabus_json
 from syllabus_processor import process_syllabus
+
+
+# ----------------------------------------------------
+# HELPER: Build a class-by-class schedule (1 class = 1 hr)
+# ----------------------------------------------------
+
+def build_class_schedule(topic_hours_df):
+    """
+    Lays every topic out on a single hour timeline back-to-back, in
+    the order they appear in topic_hours_df, then slices that
+    timeline into 1-hour "classes".
+
+    Example:
+        topic1: 0.7 hrs -> occupies hours [0.0, 0.7]
+        topic2: 1.2 hrs -> occupies hours [0.7, 1.9]
+        topic3: 1.1 hrs -> occupies hours [1.9, 3.0]
+        topic4: 2.0 hrs -> occupies hours [3.0, 5.0]
+
+        Class 1 = [0, 1) -> topic1, topic2
+        Class 2 = [1, 2) -> topic2, topic3
+        Class 3 = [2, 3) -> topic3
+        Class 4 = [3, 4) -> topic4
+        Class 5 = [4, 5) -> topic4
+
+    A topic is listed in a class whenever its [start, end) interval
+    overlaps that class's [class-1, class) interval, so a topic that
+    spills over a class boundary shows up in every class it touches.
+    """
+    intervals = []
+    current_time = 0.0
+
+    for _, row in topic_hours_df.iterrows():
+        hours = float(row["Lecture Hours"])
+        start = current_time
+        end = current_time + hours
+        intervals.append(
+            {
+                "Unit": row["Unit"],
+                "Topic": row["Topic"],
+                "start": start,
+                "end": end,
+            }
+        )
+        current_time = end
+
+    total_classes = math.ceil(current_time) if current_time > 0 else 0
+
+    class_rows = []
+    for class_num in range(1, total_classes + 1):
+        class_start = class_num - 1
+        class_end = class_num
+
+        topics_in_class = [
+            iv["Topic"]
+            for iv in intervals
+            if iv["start"] < class_end and iv["end"] > class_start
+        ]
+
+        class_rows.append(
+            {
+                "Class": class_num,
+                "Topics": ", ".join(topics_in_class) if topics_in_class else "-",
+            }
+        )
+
+    return pd.DataFrame(class_rows, columns=["Class", "Topics"])
 
 
 # ----------------------------------------------------
@@ -150,58 +217,78 @@ if txt_file is not None and pdf_file is not None:
         completed = st.session_state["completed_syllabus"]
 
         st.divider()
-        st.write("## ✅ Topics & Hours")
+        st.header("📋 Topics & Hours")
 
+        # Build one flat table across all units: Unit | Topic | Lecture Hours
+        rows = []
         for unit_name, unit_data in completed.items():
             subtopics = unit_data.get("Subtopics", []) if isinstance(unit_data, dict) else []
-            total_hours = sum(float(sub.get("lecture_hours", 0)) for sub in subtopics)
-
-            # Look up this unit's cap (if any) so we can flag over/under at a glance.
-            cap = st.session_state.get(f"limit_{unit_name}")
-
-            label = f"📂 {unit_name} — {total_hours:.1f} hrs"
-            if cap is not None:
-                label += f" / {cap:.1f} hrs cap"
-                if total_hours > cap + 1e-9:
-                    label = "🚨 " + label + "  (OVER CAP)"
-
-            with st.expander(label, expanded=True):
-                if subtopics:
-                    rows = []
-                    for sub in subtopics:
-                        topic_name = sub.get("name") or sub.get("Topic") or sub.get("topic") or ""
-                        hours = sub.get("lecture_hours", "")
-                        rows.append({"Topic": topic_name, "Lecture Hours": hours})
-                    df = pd.DataFrame(rows)
-                    st.dataframe(df, use_container_width=True, hide_index=True)
-                else:
-                    st.write("No topics found for this unit.")
-
-        import io
-        import csv
-
-        buffer = io.StringIO()
-        writer = csv.writer(buffer)
-
-        for unit_name, unit_data in completed.items():
-            subtopics = unit_data.get("Subtopics", []) if isinstance(unit_data, dict) else []
-
-            # Unit name as its own header row.
-            writer.writerow([unit_name])
-            writer.writerow(["Topic", "Lecture Hours"])
-
             for sub in subtopics:
                 topic_name = sub.get("name") or sub.get("Topic") or sub.get("topic") or ""
                 hours = sub.get("lecture_hours", "")
-                writer.writerow([topic_name, hours])
+                rows.append({"Unit": unit_name, "Topic": topic_name, "Lecture Hours": hours})
 
-            # Blank row between units for readability.
-            writer.writerow([])
+        topic_hours_df = pd.DataFrame(rows, columns=["Unit", "Topic", "Lecture Hours"])
+
+        col_a, col_b = st.columns([2, 1])
+
+        with col_a:
+            st.subheader("Topic-by-topic hours")
+            st.dataframe(
+                topic_hours_df,
+                use_container_width=True,
+                hide_index=True
+            )
+
+        with col_b:
+            unit_totals_df = (
+                topic_hours_df.groupby("Unit", sort=False)["Lecture Hours"]
+                .sum()
+                .reset_index()
+                .rename(columns={"Lecture Hours": "Total Hours"})
+            )
+
+            # Attach each unit's cap so over/under is visible at a glance.
+            unit_totals_df["Cap"] = unit_totals_df["Unit"].map(
+                lambda u: st.session_state.get(f"limit_{u}")
+            )
+
+            st.subheader("Total hours per unit")
+            st.dataframe(
+                unit_totals_df,
+                use_container_width=True,
+                hide_index=True
+            )
+            st.markdown(f"**Grand total: {topic_hours_df['Lecture Hours'].sum():g} hrs**")
 
         st.divider()
-        st.download_button(
-            label="⬇️ Download topics & hours (CSV)",
-            data=buffer.getvalue(),
-            file_name="syllabus_hours.csv",
-            mime="text/csv"
+
+        # ------------------------------------
+        # Class-by-class schedule (1 class = 1 hr)
+        # ------------------------------------
+
+        st.header("🗓️ Class-by-Class Schedule")
+        st.caption(
+            "Each row is one 1-hour class. A topic appears in every "
+            "class its hours spill into — e.g. a 1.2 hr topic shows "
+            "up in two consecutive classes."
         )
+
+        class_schedule_df = build_class_schedule(topic_hours_df)
+
+        if class_schedule_df.empty:
+            st.info("No hours to schedule yet.")
+        else:
+            st.dataframe(
+                class_schedule_df,
+                use_container_width=True,
+                hide_index=True
+            )
+
+            schedule_csv = class_schedule_df.to_csv(index=False)
+            st.download_button(
+                label="⬇️ Download Class Schedule (CSV)",
+                data=schedule_csv,
+                file_name="class_schedule.csv",
+                mime="text/csv"
+            )
