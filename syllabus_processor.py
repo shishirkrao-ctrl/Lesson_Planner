@@ -159,7 +159,6 @@ def process_syllabus(skeleton_json: dict, pdf_path: str, unit_limits: dict) -> d
             temperature=0.2,
         ),
     )
-    print(response.text)
     # Parse the LLM's JSON response
     syllabus_data = json.loads(response.text)
 
