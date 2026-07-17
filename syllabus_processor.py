@@ -2,7 +2,8 @@
 syllabus_processor.py
 
 Core (non-UI) logic for the Syllabus Hours Extractor:
-  - Uploading a PDF + skeleton JSON to Gemini to fill in difficulty/lecture_hours
+  - Uploading one or more PDFs + skeleton JSON to Gemini to fill in
+    difficulty/lecture_hours
   - Scaling and hard-capping each unit's lecture hours to a target total
 
 Kept separate from streamlit_app.py so the processing logic can be tested,
@@ -98,30 +99,56 @@ def _round_preserving_sum(values: list[float], target_total: float, decimals: in
 # Step 1 + 2: Skeleton -> Gemini fill-in -> hour scaling/capping
 # ----------------------------------------------------
 
-def process_syllabus(skeleton_json: dict, pdf_path: str, unit_limits: dict) -> dict:
+def process_syllabus(skeleton_json: dict, pdf_paths, unit_limits: dict) -> dict:
     """
     Core pipeline:
-      1. Uploads the PDF to Gemini.
+      1. Uploads ALL lecture-notes PDFs to Gemini (a syllabus's material is
+         often split across multiple files -- e.g. one per unit, or one per
+         week -- so every file is attached to the same request).
       2. Asks Gemini ONLY to fill in 'difficulty' and 'lecture_hours' for the
-         topics/subtopics that already exist in the skeleton, using the PDF
-         as the source of truth. Gemini must not add/remove/rename topics,
-         and the hours it returns are treated as RAW RELATIVE WEIGHTS only
-         -- Gemini is explicitly told not to worry about hitting any total.
+         topics/subtopics that already exist in the skeleton, using the
+         PDFs together as the source of truth. Gemini must not add/remove/
+         rename topics, and the hours it returns are treated as RAW RELATIVE
+         WEIGHTS only -- Gemini is explicitly told not to worry about
+         hitting any total.
       3. Programmatically rescales each unit's subtopic hours so they sum to
          that unit's target from `unit_limits`, and HARD-CAPS the result so
          the sum can never exceed the target (only meet or come under it,
          then any float/rounding overshoot is trimmed away in code).
 
+    Args:
+        skeleton_json: the unit/topic skeleton to fill in.
+        pdf_paths: path (str) to a single PDF, OR a list of paths to
+            multiple PDFs. All are uploaded and passed to Gemini together.
+        unit_limits: dict of unit name -> target lecture hours.
+
     Returns the completed dict.
     """
-    print(f"Uploading {pdf_path} to Gemini...")
-    uploaded_pdf = client.files.upload(file=pdf_path)
+    # Accept either a single path (backwards compatible) or a list of paths.
+    if isinstance(pdf_paths, str):
+        pdf_paths = [pdf_paths]
+
+    if not pdf_paths:
+        raise ValueError("process_syllabus requires at least one PDF path.")
+
+    uploaded_pdfs = []
+    for path in pdf_paths:
+        print(f"Uploading {path} to Gemini...")
+        uploaded_pdfs.append(client.files.upload(file=path))
+
+    num_files = len(uploaded_pdfs)
+    files_note = (
+        "a single PDF of Lecture Notes"
+        if num_files == 1
+        else f"{num_files} PDFs of Lecture Notes (attached together, "
+             f"covering the same course -- e.g. split by unit/week/module)"
+    )
 
     prompt = f"""
     You are an expert academic curriculum engineer.
 
     TASK:
-    Analyze the attached PDF Lecture Notes and use it ONLY to fill in the
+    Analyze the attached {files_note} and use them ONLY to fill in the
     missing 'difficulty' and 'lecture_hours' fields for the topics and
     subtopics that ALREADY EXIST in the Input Skeleton JSON below.
 
@@ -129,17 +156,22 @@ def process_syllabus(skeleton_json: dict, pdf_path: str, unit_limits: dict) -> d
     1. Do NOT add, remove, rename, merge, split, or reorder any unit, topic,
        or subtopic. Every key and name in the skeleton must be reproduced
        exactly as given, character-for-character, including unit names.
-    2. 'difficulty': integer from 1 (easiest) to 10 (hardest), based on the
-       conceptual depth of that topic as covered in the PDF.
-    3. 'lecture_hours': a RAW estimate in hours reflecting how much relative
-       depth/length that topic is given in the PDF. These are RELATIVE
+    2. Treat all attached PDFs as ONE combined source of truth for the
+       course. A single topic's coverage may be spread across more than one
+       file (e.g. an intro in one file and worked examples in another) --
+       in that case, combine the relevant content from every file that
+       discusses it before estimating difficulty/hours for that topic.
+    3. 'difficulty': integer from 1 (easiest) to 10 (hardest), based on the
+       conceptual depth of that topic as covered across the PDFs.
+    4. 'lecture_hours': a RAW estimate in hours reflecting how much relative
+       depth/length that topic is given across the PDFs. These are RELATIVE
        WEIGHTS ONLY -- they will be rescaled programmatically afterward to
        fit fixed per-unit totals, so do NOT try to make them sum to any
        particular number yourself. Just estimate proportionally.
-    4. Base every value strictly on the PDF content. If a topic is not
-       covered in the PDF, make a conservative estimate rather than
+    5. Base every value strictly on the PDF content. If a topic is not
+       covered in any of the PDFs, make a conservative estimate rather than
        inventing detail.
-    5. Output ONLY a valid JSON object matching the exact structure of the
+    6. Output ONLY a valid JSON object matching the exact structure of the
        skeleton below, with all nulls filled in. No commentary, no markdown
        code fences, no extra keys.
 
@@ -148,12 +180,12 @@ def process_syllabus(skeleton_json: dict, pdf_path: str, unit_limits: dict) -> d
     --- END INPUT SKELETON JSON ---
     """
 
-    print("Sending payload to Gemini...")
+    print(f"Sending payload ({num_files} PDF(s)) to Gemini...")
 
-    # Pass the prompt AND the uploaded PDF to the model
+    # Pass the prompt AND all uploaded PDFs to the model
     response = client.models.generate_content(
         model='gemini-3.5-flash',
-        contents=[prompt, uploaded_pdf],
+        contents=[prompt, *uploaded_pdfs],
         config=types.GenerateContentConfig(
             response_mime_type="application/json",
             temperature=0.2,

@@ -1,120 +1,13 @@
 import streamlit as st
 import pandas as pd
-import pdfplumber
-import re
+
 import tempfile
 import os
 import math
 
-from Extractor import generate_syllabus_json
+from Extracting.Extractor import generate_syllabus_json
+from Extracting.PD_Extractor import generate_syllabus_json_from_pdf
 from syllabus_processor import process_syllabus
-
-
-# ----------------------------------------------------
-# HELPER: Extract text lines along with their font size
-# (same logic as Generator2.py, used to detect headings)
-# ----------------------------------------------------
-
-def extract_lines_with_size(pdf_file):
-    """
-    Reads the PDF character-by-character and groups characters into
-    visual lines, keeping track of the font size used on each line.
-    Font size is what actually distinguishes headings from body text
-    in most syllabus PDFs (headings are printed larger/bolder),
-    which is far more reliable than guessing from punctuation.
-    """
-    lines = []
-
-    with pdfplumber.open(pdf_file) as pdf:
-        for page in pdf.pages:
-            chars = page.chars
-            grouped = {}
-
-            for c in chars:
-                key = round(c["top"], 1)
-                grouped.setdefault(key, []).append(c)
-
-            for top in sorted(grouped.keys()):
-                cs = grouped[top]
-                text = "".join(c["text"] for c in cs).strip()
-
-                if not text:
-                    continue
-
-                size = max(round(c["size"], 1) for c in cs)
-                lines.append((text, size))
-
-    return lines
-
-
-# ----------------------------------------------------
-# HELPER: Group lines into sections using font size
-# (same logic as Generator2.py)
-# ----------------------------------------------------
-
-def build_sections(lines, heading_size_threshold=12):
-    """
-    Any line whose font size is >= heading_size_threshold is treated
-    as a new heading (unit). All lines that follow are merged into
-    that section's body until the next heading appears. The merged
-    body is then split into individual topics on commas.
-    """
-    sections = []
-    current = None
-
-    for text, size in lines:
-        # Skip standalone page numbers
-        if text.isdigit():
-            continue
-
-        if size >= heading_size_threshold:
-            current = {"heading": text, "body": ""}
-            sections.append(current)
-        else:
-            if current is None:
-                current = {"heading": "General", "body": ""}
-                sections.append(current)
-            current["body"] += " " + text
-
-    result = []
-    for s in sections:
-        body = re.sub(r" +", " ", s["body"]).strip()
-        topics = [t.strip() for t in body.split(",") if t.strip()]
-        result.append({"heading": s["heading"], "topics": topics})
-
-    return result
-
-
-# ----------------------------------------------------
-# HELPER: Turn a syllabus PDF into the same skeleton shape
-# that generate_syllabus_json() produces from a TXT file,
-# i.e. {unit_name: {"Subtopics": [topic, topic, ...]}}
-# ----------------------------------------------------
-
-def generate_syllabus_json_from_pdf(pdf_file):
-    lines = extract_lines_with_size(pdf_file)
-    sections = build_sections(lines)
-
-    skeleton = {}
-    for section in sections:
-        heading = section["heading"]
-        topics = section["topics"]
-
-        if not topics:
-            continue
-
-        new_subtopics = [
-            {"name": name, "difficulty": None, "lecture_hours": None}
-            for name in topics
-        ]
-
-        if heading in skeleton:
-            skeleton[heading]["Subtopics"].extend(new_subtopics)
-        else:
-            skeleton[heading] = {"Subtopics": new_subtopics}
-
-    return skeleton
-
 
 # ----------------------------------------------------
 # HELPER: Build a class-by-class schedule (1 class = 1 hr)
@@ -194,10 +87,10 @@ st.set_page_config(
 
 st.title("📘 Syllabus Hours Extractor")
 st.write(
-    "Upload a syllabus .txt file and the matching lecture-notes PDF. "
-    "The app builds a topic skeleton from the text, sends it plus the PDF "
-    "to Gemini to fill in difficulty/hours, scales the hours to your "
-    "per-unit targets, and displays the result."
+    "Upload a syllabus .txt file and the matching lecture-notes PDF(s). "
+    "The app builds a topic skeleton from the text, sends it plus the "
+    "PDF(s) to Gemini to fill in difficulty/hours, scales the hours to "
+    "your per-unit targets, and displays the result."
 )
 
 
@@ -222,11 +115,18 @@ with col_syllabus:
         syllabus_pdf_file = st.file_uploader("Choose a syllabus PDF file", type=["pdf"])
 
 with col_pdf:
-    pdf_file = st.file_uploader("Choose the lecture-notes PDF", type=["pdf"])
+    # Multiple lecture-notes PDFs are supported -- e.g. one file per unit,
+    # per week, or per module. All of them are sent to Gemini together so
+    # it can allot difficulty/hours using the full picture.
+    pdf_files = st.file_uploader(
+        "Choose the lecture-notes PDF(s)",
+        type=["pdf"],
+        accept_multiple_files=True,
+    )
 
 syllabus_source_file = txt_file if syllabus_input_type == "TXT" else syllabus_pdf_file
 
-if syllabus_source_file is not None and pdf_file is not None:
+if syllabus_source_file is not None and pdf_files:
 
     st.success("✅ Files Uploaded Successfully")
 
@@ -238,7 +138,15 @@ if syllabus_source_file is not None and pdf_file is not None:
         st.write("**Syllabus:**", syllabus_source_file.name, f"({round(syllabus_source_file.size / 1024, 2)} KB)")
 
     with col2:
-        st.write("**Lecture notes:**", pdf_file.name, f"({round(pdf_file.size / 1024, 2)} KB)")
+        total_kb = sum(f.size for f in pdf_files) / 1024
+        st.write(
+            "**Lecture notes:**",
+            f"{len(pdf_files)} file(s)",
+            f"({round(total_kb, 2)} KB total)",
+        )
+        with st.expander("View lecture-notes files"):
+            for f in pdf_files:
+                st.write("•", f.name, f"({round(f.size / 1024, 2)} KB)")
 
     st.divider()
 
@@ -273,9 +181,9 @@ if syllabus_source_file is not None and pdf_file is not None:
 
         st.write("### 🎯 Target hours per unit")
         st.caption(
-            "Gemini estimates raw relative hours per topic from the PDF; these "
-            "targets are then used to scale each unit's topics so the total "
-            "never exceeds the limit you set here."
+            "Gemini estimates raw relative hours per topic from the PDF(s); "
+            "these targets are then used to scale each unit's topics so the "
+            "total never exceeds the limit you set here."
         )
 
         unit_limits = {}
@@ -293,25 +201,29 @@ if syllabus_source_file is not None and pdf_file is not None:
         st.divider()
 
         # ----------------------------------------------------
-        # Step 2: Send skeleton + PDF to Gemini, fill in
+        # Step 2: Send skeleton + PDF(s) to Gemini, fill in
         # difficulty/lecture_hours, and scale+cap to the unit targets.
         # ----------------------------------------------------
 
         if st.button("🤖 Fill Hours & Difficulty with Gemini"):
-            tmp_pdf_path = None
+            tmp_pdf_paths = []
             try:
-                with st.spinner("Uploading PDF to Gemini and filling in hours/difficulty... this can take a minute."):
-                    # process_syllabus() expects a path on disk for the PDF,
-                    # so persist the uploaded file to a temp file.
-                    with tempfile.NamedTemporaryFile(
-                        delete=False, suffix=".pdf"
-                    ) as tmp_pdf:
-                        tmp_pdf.write(pdf_file.getvalue())
-                        tmp_pdf_path = tmp_pdf.name
+                with st.spinner(
+                    f"Uploading {len(pdf_files)} PDF(s) to Gemini and filling in "
+                    "hours/difficulty... this can take a minute."
+                ):
+                    # process_syllabus() expects paths on disk for the PDFs,
+                    # so persist each uploaded file to its own temp file.
+                    for f in pdf_files:
+                        with tempfile.NamedTemporaryFile(
+                            delete=False, suffix=".pdf"
+                        ) as tmp_pdf:
+                            tmp_pdf.write(f.getvalue())
+                            tmp_pdf_paths.append(tmp_pdf.name)
 
                     completed_syllabus = process_syllabus(
                         skeleton_json=syllabus,
-                        pdf_path=tmp_pdf_path,
+                        pdf_paths=tmp_pdf_paths,
                         unit_limits=unit_limits
                     )
 
@@ -320,8 +232,9 @@ if syllabus_source_file is not None and pdf_file is not None:
             except Exception as e:
                 st.error(f"❌ Gemini processing failed: {e}")
             finally:
-                if tmp_pdf_path and os.path.exists(tmp_pdf_path):
-                    os.remove(tmp_pdf_path)
+                for p in tmp_pdf_paths:
+                    if p and os.path.exists(p):
+                        os.remove(p)
 
     # ----------------------------------------
     # Build + offer a CSV download (persists across reruns)
