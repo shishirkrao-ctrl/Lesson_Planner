@@ -8,15 +8,6 @@ def extract_topics(topic_line):
 
     return topics
 
-def save_json(data, filename):
-    """
-    Saves dictionary into JSON file.
-    """
-
-    with open(filename, "w", encoding="utf-8") as file:
-        json.dump(data, file, indent=4)
-
-    print("JSON saved successfully.")
 def split_into_topics(text):
     """
     Splits the syllabus into Topic -> Subtopics.
@@ -78,12 +69,12 @@ def generate_syllabus_json(syllabus_text: str) -> dict:
     the shape json_filler.py's process_syllabus() expects as input.
     """
     cleaned = clean_text(syllabus_text)
-    topics = split_into_topics(cleaned)
+    topic_dict = split_into_topics(cleaned)
 
     final_output = {}
-    for topic, subtopics in topics.items():
-        final_output[topic] = {
-            "Subtopics": extract_topics(subtopics)
+    for unit, topics in topic_dict.items():
+        final_output[unit] = {
+            "Subtopics": extract_topics(topics)
         }
 
     return final_output
