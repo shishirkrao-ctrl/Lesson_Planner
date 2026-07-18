@@ -259,13 +259,18 @@ if syllabus_source_file is not None and pdf_files:
         st.header("📋 Topics & Hours")
 
         # Build one flat table across all units: Unit | Topic | Lecture Hours
+        #
+        # syllabus_processor.py's process_syllabus() rebuilds its output from
+        # our own skeleton, so every subtopic here is guaranteed to be a dict
+        # with "name" and a numeric "lecture_hours" (defaulting to 0.0 if
+        # Gemini's response couldn't be matched to that topic -- see the
+        # WARNING it prints in that case). The isinstance(sub, str) branch
+        # below is just a defensive fallback and shouldn't normally trigger.
         rows = []
         for unit_name, unit_data in completed.items():
             subtopics = unit_data.get("Subtopics", []) if isinstance(unit_data, dict) else []
             for sub in subtopics:
                 if isinstance(sub, str):
-                    # Defensive fallback: an older/unexpected skeleton shape
-                    # where the subtopic never got wrapped into an object.
                     topic_name, hours = sub, ""
                 else:
                     topic_name = sub.get("name") or sub.get("Topic") or sub.get("topic") or ""

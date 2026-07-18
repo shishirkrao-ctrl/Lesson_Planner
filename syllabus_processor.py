@@ -36,6 +36,151 @@ def _norm(name: str) -> str:
 
 
 # ----------------------------------------------------
+# Helper: pull a value out of a dict trying several possible
+# key spellings, since Gemini isn't 100% reliable about which
+# key name it uses for a given field.
+# ----------------------------------------------------
+
+def _get_any(d: dict, keys: list):
+    for k in keys:
+        if k in d and d[k] not in (None, ""):
+            return d[k]
+    return None
+
+
+_NAME_KEYS = ["name", "Name", "topic", "Topic", "title", "Title", "subtopic", "Subtopic"]
+_DIFF_KEYS = ["difficulty", "Difficulty"]
+_HOURS_KEYS = ["lecture_hours", "Lecture_Hours", "lectureHours", "hours", "Hours"]
+_SUBTOPIC_LIST_KEYS = ["Subtopics", "subtopics", "Subtopic", "topics", "Topics"]
+
+
+# ----------------------------------------------------
+# Helper: turn Gemini's raw JSON response into something we can
+# safely look values up from, WITHOUT trusting its structure to
+# match our skeleton exactly.
+#
+# Returns:
+#   exact_lookup: (norm_unit, norm_topic_name) -> {"difficulty", "lecture_hours"}
+#   unit_lists:   norm_unit -> ordered list of {"difficulty", "lecture_hours"}
+#                 (used as a positional fallback if name-matching misses but
+#                 the topic counts line up, e.g. Gemini reworded a topic
+#                 slightly but kept it in the same position)
+# ----------------------------------------------------
+
+def _flatten_gemini_response(gemini_data: dict):
+    exact_lookup = {}
+    unit_lists = {}
+
+    if not isinstance(gemini_data, dict):
+        return exact_lookup, unit_lists
+
+    for unit_name, unit_data in gemini_data.items():
+        norm_unit = _norm(unit_name)
+
+        subtopics = None
+        if isinstance(unit_data, dict):
+            subtopics = _get_any(unit_data, _SUBTOPIC_LIST_KEYS)
+        elif isinstance(unit_data, list):
+            subtopics = unit_data
+
+        if not isinstance(subtopics, list):
+            continue
+
+        ordered = []
+        for entry in subtopics:
+            if not isinstance(entry, dict):
+                # A bare string has no difficulty/hours to recover.
+                ordered.append({"difficulty": None, "lecture_hours": None})
+                continue
+
+            topic_name = _get_any(entry, _NAME_KEYS)
+            values = {
+                "difficulty": _get_any(entry, _DIFF_KEYS),
+                "lecture_hours": _get_any(entry, _HOURS_KEYS),
+            }
+            ordered.append(values)
+
+            if topic_name:
+                exact_lookup[(norm_unit, _norm(topic_name))] = values
+
+        unit_lists[norm_unit] = ordered
+
+    return exact_lookup, unit_lists
+
+
+# ----------------------------------------------------
+# Helper: rebuild the syllabus dict FROM THE ORIGINAL SKELETON,
+# only pulling 'difficulty'/'lecture_hours' out of Gemini's response.
+#
+# This guarantees the output always has exactly the units/topics/
+# key-names our own code produced -- Gemini's response is treated
+# purely as a data source to look values up in, not as the object
+# we build the rest of the pipeline on top of. Any topic Gemini's
+# response can't be matched to is logged explicitly and defaults
+# to 0 hours, instead of silently disappearing several steps later
+# in a CSV column.
+# ----------------------------------------------------
+
+def _rebuild_from_skeleton(skeleton_json: dict, gemini_data: dict) -> dict:
+    exact_lookup, unit_lists = _flatten_gemini_response(gemini_data)
+
+    result = {}
+    unmatched = []
+
+    for unit_name, unit_data in skeleton_json.items():
+        norm_unit = _norm(unit_name)
+        subtopics_in = unit_data.get("Subtopics", []) if isinstance(unit_data, dict) else []
+        positional = unit_lists.get(norm_unit, [])
+        use_positional_fallback = len(positional) == len(subtopics_in)
+
+        new_subtopics = []
+        for i, sub in enumerate(subtopics_in):
+            if isinstance(sub, dict):
+                topic_name = _get_any(sub, _NAME_KEYS) or ""
+            elif isinstance(sub, str):
+                topic_name = sub
+            else:
+                topic_name = ""
+
+            if not topic_name:
+                continue
+
+            match = exact_lookup.get((norm_unit, _norm(topic_name)))
+
+            if match is None and use_positional_fallback:
+                match = positional[i]
+
+            if match is None or match.get("lecture_hours") is None:
+                unmatched.append(f"{unit_name} -> {topic_name}")
+                difficulty = match.get("difficulty") if match else None
+                hours = 0.0
+            else:
+                difficulty = match.get("difficulty")
+                try:
+                    hours = float(match.get("lecture_hours"))
+                except (TypeError, ValueError):
+                    hours = 0.0
+
+            new_subtopics.append({
+                "name": topic_name,
+                "difficulty": difficulty,
+                "lecture_hours": hours,
+            })
+
+        result[unit_name] = {"Subtopics": new_subtopics}
+
+    if unmatched:
+        print(
+            "⚠️ WARNING: could not match Gemini's response to these topics -- "
+            "they defaulted to 0 lecture hours:"
+        )
+        for u in unmatched:
+            print(f"   - {u}")
+
+    return result
+
+
+# ----------------------------------------------------
 # Helper: round a list of values to 1 decimal place so that
 # they sum EXACTLY to a given target (largest-remainder method)
 # ----------------------------------------------------
@@ -191,8 +336,13 @@ def process_syllabus(skeleton_json: dict, pdf_paths, unit_limits: dict) -> dict:
             temperature=0.2,
         ),
     )
-    # Parse the LLM's JSON response
-    syllabus_data = json.loads(response.text)
+    # Parse the LLM's JSON response. IMPORTANT: we do NOT use this as our
+    # working data structure directly -- Gemini can drift on key names,
+    # topic wording, etc. Instead we treat it purely as a source to pull
+    # 'difficulty'/'lecture_hours' values from, and rebuild the syllabus
+    # from our own skeleton so the output shape is always guaranteed.
+    gemini_data = json.loads(response.text)
+    syllabus_data = _rebuild_from_skeleton(skeleton_json, gemini_data)
 
     # ---------------------------------------------------------
     # Step 2: Scale + hard-cap lecture hours per unit
