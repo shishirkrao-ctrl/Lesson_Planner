@@ -1,55 +1,176 @@
-import streamlit as st
-import pandas as pd
+"""
+Lesson Planner — frontend
 
-import tempfile
-import os
+Turns a syllabus (TXT or PDF) + matching lecture-notes PDF(s) into a lesson
+plan with hours allocated per topic and a class-by-class schedule. This file
+is the UI layer only: every call into the actual pipeline (skeleton
+building, Gemini enrichment, hour scaling) is delegated to the untouched
+backend modules below. No pipeline logic lives in this file — only
+presentation, state, and layout.
+"""
+
+import html
 import math
+import os
+import tempfile
+from pathlib import Path
 
+import pandas as pd
+import streamlit as st
+
+# --- backend (unchanged) ---------------------------------------------------
 from Extracting.Extractor import generate_syllabus_json
 from Extracting.PD_Extractor import generate_syllabus_json_from_pdf
 from syllabus_processor import process_syllabus
 
-# ----------------------------------------------------
-# HELPER: Build a class-by-class schedule (1 class = 1 hr)
-# ----------------------------------------------------
+# =============================================================================
+# PAGE CONFIG + STYLES
+# =============================================================================
 
-def build_class_schedule(topic_hours_df):
+st.set_page_config(
+    page_title="Lesson Planner",
+    page_icon="▍",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+
+def _inject_css() -> None:
+    css_path = Path(__file__).parent / "styles.css"
+    if css_path.exists():
+        try:
+            st.markdown(f"<style>{css_path.read_text(encoding='utf-8')}</style>", unsafe_allow_html=True)
+        except OSError:
+            pass
+
+
+_inject_css()
+
+# =============================================================================
+# CONSTANTS
+# =============================================================================
+
+DEFAULT_UNIT_HOURS = 12.0
+STEP_LABELS = [(1, "source files"), (2, "hour targets"), (3, "lesson plan")]
+
+# =============================================================================
+# SESSION STATE
+# =============================================================================
+
+_DEFAULTS = {
+    "skeleton": None,
+    "sections": None,
+    "full_json": None,
+    "error": None,
+    "source_signature": None,
+    "uploader_version": 0,
+}
+for _k, _v in _DEFAULTS.items():
+    st.session_state.setdefault(_k, _v)
+
+
+def reset_state() -> None:
+    version = st.session_state.get("uploader_version", 0) + 1
+    for k, v in _DEFAULTS.items():
+        st.session_state[k] = v
+    st.session_state["uploader_version"] = version
+
+
+def current_step() -> int:
+    if st.session_state["full_json"]:
+        return 3
+    if st.session_state["skeleton"]:
+        return 2
+    return 1
+
+
+# =============================================================================
+# DATA HELPERS
+# =============================================================================
+
+
+def _topic_name(item) -> str:
+    if isinstance(item, str):
+        return item.strip()
+    return (item.get("name") or item.get("Topic") or item.get("topic") or "").strip()
+
+
+def _topic_hours(item):
+    if isinstance(item, str):
+        return None
+    return item.get("lecture_hours")
+
+
+def _topic_difficulty(item):
+    if isinstance(item, str):
+        return None
+    return item.get("difficulty")
+
+
+def parse_json_sections(data: dict) -> list:
+    """Turns the completed syllabus JSON into [{heading, topics: [...]}, ...]."""
+    sections = []
+    for unit_name, unit_data in data.items():
+        subtopics = unit_data.get("Subtopics", []) if isinstance(unit_data, dict) else []
+        topics = []
+        for item in subtopics:
+            name = _topic_name(item)
+            if not name:
+                continue
+            hours = _topic_hours(item)
+            if hours is None:
+                hours = 0
+            topics.append({"name": name, "hours": hours, "difficulty": _topic_difficulty(item)})
+        sections.append({"heading": unit_name, "topics": topics})
+    return sections
+
+
+def build_hours_table(sections: list):
+    rows = []
+    for section in sections:
+        for t in section["topics"]:
+            rows.append(
+                {
+                    "Unit": section["heading"],
+                    "Topic": t["name"],
+                    "Lecture Hours": t["hours"],
+                    "Difficulty": t["difficulty"] if t["difficulty"] is not None else "",
+                }
+            )
+    topic_df = pd.DataFrame(rows, columns=["Unit", "Topic", "Lecture Hours", "Difficulty"])
+
+    if topic_df.empty:
+        unit_totals_df = pd.DataFrame(columns=["Unit", "Total Hours"])
+    else:
+        unit_totals_df = (
+            topic_df.groupby("Unit", sort=False)["Lecture Hours"]
+            .sum()
+            .reset_index()
+            .rename(columns={"Lecture Hours": "Total Hours"})
+        )
+    return topic_df, unit_totals_df
+
+
+def build_class_schedule(topic_hours_df: pd.DataFrame) -> pd.DataFrame:
     """
-    Lays every topic out on a single hour timeline back-to-back, in
-    the order they appear in topic_hours_df, then slices that
-    timeline into 1-hour "classes".
-
-    Example:
-        topic1: 0.7 hrs -> occupies hours [0.0, 0.7]
-        topic2: 1.2 hrs -> occupies hours [0.7, 1.9]
-        topic3: 1.1 hrs -> occupies hours [1.9, 3.0]
-        topic4: 2.0 hrs -> occupies hours [3.0, 5.0]
-
-        Class 1 = [0, 1) -> topic1, topic2
-        Class 2 = [1, 2) -> topic2, topic3
-        Class 3 = [2, 3) -> topic3
-        Class 4 = [3, 4) -> topic4
-        Class 5 = [4, 5) -> topic4
-
-    A topic is listed in a class whenever its [start, end) interval
-    overlaps that class's [class-1, class) interval, so a topic that
-    spills over a class boundary shows up in every class it touches.
+    Lays every topic out on a single hour timeline back-to-back, in the
+    order they appear in topic_hours_df, then slices that timeline into
+    1-hour "classes". A topic is listed in a class whenever its
+    [start, end) interval overlaps that class's [class-1, class) interval,
+    so a topic that spills over a class boundary shows up in every class
+    it touches.
     """
     intervals = []
     current_time = 0.0
 
     for _, row in topic_hours_df.iterrows():
-        hours = float(row["Lecture Hours"])
+        try:
+            hours = float(row["Lecture Hours"])
+        except (TypeError, ValueError):
+            hours = 0.0
         start = current_time
         end = current_time + hours
-        intervals.append(
-            {
-                "Unit": row["Unit"],
-                "Topic": row["Topic"],
-                "start": start,
-                "end": end,
-            }
-        )
+        intervals.append({"Unit": row["Unit"], "Topic": row["Topic"], "start": start, "end": end})
         current_time = end
 
     total_classes = math.ceil(current_time) if current_time > 0 else 0
@@ -58,286 +179,384 @@ def build_class_schedule(topic_hours_df):
     for class_num in range(1, total_classes + 1):
         class_start = class_num - 1
         class_end = class_num
-
         topics_in_class = [
-            iv["Topic"]
-            for iv in intervals
-            if iv["start"] < class_end and iv["end"] > class_start
+            iv["Topic"] for iv in intervals if iv["start"] < class_end and iv["end"] > class_start
         ]
-
         class_rows.append(
-            {
-                "Class": class_num,
-                "Topics": ", ".join(topics_in_class) if topics_in_class else "-",
-            }
+            {"Class": class_num, "Topics": ", ".join(topics_in_class) if topics_in_class else "-"}
         )
 
     return pd.DataFrame(class_rows, columns=["Class", "Topics"])
 
 
-# ----------------------------------------------------
-# PAGE CONFIGURATION
-# ----------------------------------------------------
-
-st.set_page_config(
-    page_title="Syllabus Hours Extractor",
-    page_icon="📘",
-    layout="wide"
-)
-
-st.title("📘 Syllabus Hours Extractor")
-st.write(
-    "Upload a syllabus .txt file and the matching lecture-notes PDF(s). "
-    "The app builds a topic skeleton from the text, sends it plus the "
-    "PDF(s) to Gemini to fill in difficulty/hours, scales the hours to "
-    "your per-unit targets, and displays the result."
-)
+# =============================================================================
+# RENDER: SIDEBAR
+# =============================================================================
 
 
-# ----------------------------------------------------
-# FILE UPLOAD
-# ----------------------------------------------------
-
-syllabus_input_type = st.radio(
-    "Syllabus input format",
-    options=["TXT", "PDF"],
-    horizontal=True,
-)
-
-col_syllabus, col_pdf = st.columns(2)
-
-with col_syllabus:
-    if syllabus_input_type == "TXT":
-        txt_file = st.file_uploader("Choose a syllabus TXT file", type=["txt"])
-        syllabus_pdf_file = None
-    else:
-        txt_file = None
-        syllabus_pdf_file = st.file_uploader("Choose a syllabus PDF file", type=["pdf"])
-
-with col_pdf:
-    # Multiple lecture-notes PDFs are supported -- e.g. one file per unit,
-    # per week, or per module. All of them are sent to Gemini together so
-    # it can allot difficulty/hours using the full picture.
-    pdf_files = st.file_uploader(
-        "Choose the lecture-notes PDF(s)",
-        type=["pdf"],
-        accept_multiple_files=True,
-    )
-
-syllabus_source_file = txt_file if syllabus_input_type == "TXT" else syllabus_pdf_file
-
-if syllabus_source_file is not None and pdf_files:
-
-    st.success("✅ Files Uploaded Successfully")
-
-    st.write("### File Details")
-
-    col1, col2 = st.columns(2)
-
-    with col1:
-        st.write("**Syllabus:**", syllabus_source_file.name, f"({round(syllabus_source_file.size / 1024, 2)} KB)")
-
-    with col2:
-        total_kb = sum(f.size for f in pdf_files) / 1024
-        st.write(
-            "**Lecture notes:**",
-            f"{len(pdf_files)} file(s)",
-            f"({round(total_kb, 2)} KB total)",
+def render_sidebar() -> None:
+    with st.sidebar:
+        st.markdown(
+            """
+            <div class="sh-brand">
+                <span class="sh-brand-mark">&#9615;</span>
+                <div>
+                    <div class="sh-brand-name">Lesson Planner</div>
+                    <div class="sh-brand-tag">syllabus &rarr; lesson plan</div>
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
         )
-        with st.expander("View lecture-notes files"):
-            for f in pdf_files:
-                st.write("•", f.name, f"({round(f.size / 1024, 2)} KB)")
 
-    st.divider()
-
-    if st.button("📖 Extract Syllabus"):
-        # Build the skeleton (Step 1 only) as soon as the syllabus source is
-        # available, so we know the unit names and can show hour-target
-        # inputs for them. Works the same whether the syllabus came in as
-        # TXT or PDF -- both paths produce the identical skeleton shape.
-        try:
-            if syllabus_input_type == "TXT":
-                txt_bytes = txt_file.getvalue()
-                syllabus_text = txt_bytes.decode("utf-8")
-                syllabus = generate_syllabus_json(syllabus_text)
+        step = current_step()
+        rows = []
+        for num, label in STEP_LABELS:
+            if num < step:
+                cls, mark = "done", "&#10003;"
+            elif num == step:
+                cls, mark = "active", "&#8250;"
             else:
-                syllabus = generate_syllabus_json_from_pdf(syllabus_pdf_file)
+                cls, mark = "pending", "&middot;"
+            rows.append(
+                f'<div class="sh-step sh-step-{cls}">'
+                f'<span class="sh-step-mark">[{mark}]</span>'
+                f'<span class="sh-step-label">{label}</span>'
+                f"</div>"
+            )
+        st.markdown(f'<div class="sh-tracker">{"".join(rows)}</div>', unsafe_allow_html=True)
 
-            st.session_state["syllabus"] = syllabus
-            # Clear any previously completed syllabus from an earlier upload/run.
-            st.session_state.pop("completed_syllabus", None)
-        except UnicodeDecodeError as e:
-            st.error(f"❌ Could not read TXT file: {e}")
+        if st.session_state["skeleton"]:
+            n_units = len(st.session_state["skeleton"])
+            n_topics = sum(len(v.get("Subtopics", [])) for v in st.session_state["skeleton"].values())
+            st.markdown(
+                f"""
+                <div class="sh-stat-block">
+                    <div class="sh-stat"><span class="sh-stat-label">units</span><span class="sh-stat-value">{n_units}</span></div>
+                    <div class="sh-stat"><span class="sh-stat-label">topics</span><span class="sh-stat-value">{n_topics}</span></div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
 
-    # ----------------------------------------------------
-    # Target hours per unit + trigger Gemini fill-in
-    # (kept outside the "Extract Syllabus" button block so the
-    # widgets persist across reruns, e.g. when a number_input changes)
-    # ----------------------------------------------------
+        if st.button("\u21ba  start over", key="reset_btn", width="stretch"):
+            reset_state()
+            st.rerun()
 
-    if "syllabus" in st.session_state and st.session_state["syllabus"]:
-        syllabus = st.session_state["syllabus"]
-        unit_names = list(syllabus.keys())
 
-        st.write("### 🎯 Target hours per unit")
-        st.caption(
-            "Gemini estimates raw relative hours per topic from the PDF(s); "
-            "these targets are then used to scale each unit's topics so the "
-            "total never exceeds the limit you set here."
+# =============================================================================
+# RENDER: STEP 1 — UPLOAD
+# =============================================================================
+
+
+def render_upload_card():
+    with st.container(border=True):
+        st.markdown('<div class="sh-card-title">Upload source files</div>', unsafe_allow_html=True)
+        st.markdown(
+            '<p class="sh-hint">A syllabus (as text or PDF) plus one or more matching lecture-notes PDFs.</p>',
+            unsafe_allow_html=True,
         )
 
+        version = st.session_state["uploader_version"]
+
+        syllabus_input_type = st.radio(
+            "Syllabus input format",
+            options=["TXT", "PDF"],
+            horizontal=True,
+            key=f"syllabus_format_{version}",
+        )
+
+        col_syllabus, col_pdf = st.columns(2, gap="medium")
+        with col_syllabus:
+            if syllabus_input_type == "TXT":
+                syllabus_file = st.file_uploader(
+                    "syllabus text file", type=["txt"], label_visibility="collapsed", key=f"txt_uploader_{version}"
+                )
+            else:
+                syllabus_file = st.file_uploader(
+                    "syllabus pdf file", type=["pdf"], label_visibility="collapsed", key=f"syllabus_pdf_uploader_{version}"
+                )
+        with col_pdf:
+            notes_files = st.file_uploader(
+                "lecture notes pdf(s)",
+                type=["pdf"],
+                accept_multiple_files=True,
+                label_visibility="collapsed",
+                key=f"notes_uploader_{version}",
+            )
+
+        if syllabus_file and notes_files:
+            chips = [
+                f'<span class="sh-file-chip">&#10003; {html.escape(syllabus_file.name)} '
+                f'<em>{round(syllabus_file.size / 1024, 1)} KB</em></span>'
+            ]
+            for f in notes_files:
+                chips.append(
+                    f'<span class="sh-file-chip">&#10003; {html.escape(f.name)} '
+                    f'<em>{round(f.size / 1024, 1)} KB</em></span>'
+                )
+            st.markdown(f'<div class="sh-file-row">{"".join(chips)}</div>', unsafe_allow_html=True)
+        else:
+            st.markdown(
+                '<p class="sh-hint">Add both the syllabus and at least one lecture-notes PDF to continue.</p>',
+                unsafe_allow_html=True,
+            )
+
+    return syllabus_input_type, syllabus_file, notes_files
+
+
+def _normalize_skeleton(skeleton: dict) -> dict:
+    """
+    generate_syllabus_json() (TXT path) returns each unit's "Subtopics" as
+    a flat list of topic-name strings, while generate_syllabus_json_from_pdf()
+    (PDF path) returns a list of {"name", "difficulty", "lecture_hours"}
+    dicts. process_syllabus() (backend, unchanged) expects the dict shape --
+    feeding it plain strings is what causes
+    "'str' object has no attribute 'get'". Normalize here, in the frontend
+    glue code, so both syllabus paths hand the backend the same shape.
+    """
+    normalized = {}
+    for unit_name, unit_data in skeleton.items():
+        subtopics = unit_data.get("Subtopics", []) if isinstance(unit_data, dict) else []
+        new_subtopics = [
+            sub if isinstance(sub, dict) else {"name": sub, "difficulty": None, "lecture_hours": None}
+            for sub in subtopics
+        ]
+        normalized[unit_name] = {"Subtopics": new_subtopics}
+    return normalized
+
+
+def handle_upload(syllabus_input_type, syllabus_file, notes_files) -> None:
+    notes_signature = tuple((f.name, f.size) for f in notes_files)
+    signature = (syllabus_input_type, syllabus_file.name, syllabus_file.size, notes_signature)
+    if st.session_state["source_signature"] == signature:
+        return
+
+    st.session_state["source_signature"] = signature
+    st.session_state["sections"] = None
+    st.session_state["full_json"] = None
+    st.session_state["error"] = None
+
+    try:
+        if syllabus_input_type == "TXT":
+            syllabus_text = syllabus_file.getvalue().decode("utf-8")
+            skeleton = generate_syllabus_json(syllabus_text)
+        else:
+            skeleton = generate_syllabus_json_from_pdf(syllabus_file)
+        st.session_state["skeleton"] = _normalize_skeleton(skeleton)
+    except UnicodeDecodeError:
+        st.session_state["skeleton"] = None
+        st.session_state["error"] = f"couldn't read {syllabus_file.name} — make sure it's saved as UTF-8 text."
+    except Exception as e:
+        st.session_state["skeleton"] = None
+        st.session_state["error"] = f"couldn't parse the syllabus: {e}"
+
+
+# =============================================================================
+# RENDER: STEP 2 — CONFIGURE + GENERATE
+# =============================================================================
+
+
+def render_configure_card(skeleton: dict) -> dict:
+    with st.container(border=True):
+        st.markdown('<div class="sh-card-title">Set target hours per unit</div>', unsafe_allow_html=True)
+        st.markdown(
+            '<p class="sh-hint">Topics within each unit are weighted by difficulty, then scaled to fit the target you set here.</p>',
+            unsafe_allow_html=True,
+        )
+
+        unit_names = list(skeleton.keys())
         unit_limits = {}
-        cols = st.columns(min(len(unit_names), 4) or 1)
+        n_cols = min(len(unit_names), 4) or 1
+        cols = st.columns(n_cols)
         for i, unit_name in enumerate(unit_names):
-            with cols[i % len(cols)]:
+            n_topics = len(skeleton[unit_name].get("Subtopics", []))
+            with cols[i % n_cols]:
+                st.markdown(
+                    f'<div class="sh-unit-label">'
+                    f'<div class="sh-unit-name">{html.escape(unit_name)}</div>'
+                    f'<div class="sh-unit-count">{n_topics} topics</div></div>',
+                    unsafe_allow_html=True,
+                )
                 unit_limits[unit_name] = st.number_input(
                     unit_name,
                     min_value=0.0,
-                    value=12.0,
+                    value=DEFAULT_UNIT_HOURS,
                     step=0.5,
-                    key=f"limit_{unit_name}"
+                    key=f"limit_{unit_name}",
+                    label_visibility="collapsed",
                 )
 
-        st.divider()
-
-        # ----------------------------------------------------
-        # Step 2: Send skeleton + PDF(s) to Gemini, fill in
-        # difficulty/lecture_hours, and scale+cap to the unit targets.
-        # ----------------------------------------------------
-
-        if st.button("🤖 Fill Hours & Difficulty with Gemini"):
-            tmp_pdf_paths = []
-            try:
-                with st.spinner(
-                    f"Uploading {len(pdf_files)} PDF(s) to Gemini and filling in "
-                    "hours/difficulty... this can take a minute."
-                ):
-                    # process_syllabus() expects paths on disk for the PDFs,
-                    # so persist each uploaded file to its own temp file.
-                    for f in pdf_files:
-                        with tempfile.NamedTemporaryFile(
-                            delete=False, suffix=".pdf"
-                        ) as tmp_pdf:
-                            tmp_pdf.write(f.getvalue())
-                            tmp_pdf_paths.append(tmp_pdf.name)
-
-                    completed_syllabus = process_syllabus(
-                        skeleton_json=syllabus,
-                        pdf_paths=tmp_pdf_paths,
-                        unit_limits=unit_limits
-                    )
-
-                st.session_state["completed_syllabus"] = completed_syllabus
-                st.success("✅ Hours and difficulty filled in and scaled successfully!")
-            except Exception as e:
-                st.error(f"❌ Gemini processing failed: {e}")
-            finally:
-                for p in tmp_pdf_paths:
-                    if p and os.path.exists(p):
-                        os.remove(p)
-
-    # ----------------------------------------
-    # Build + offer a CSV download (persists across reruns)
-    # Layout: each unit's name on its own row, followed by that
-    # unit's topics and their hours, e.g.:
-    #
-    #   Unit 1: Introduction
-    #   Topic,Lecture Hours
-    #   Overview,2.5
-    #   History,3.0
-    #
-    #   Unit 2: Data Structures
-    #   Topic,Lecture Hours
-    #   Arrays,4.0
-    #   ...
-    # ----------------------------------------
-
-    if "completed_syllabus" in st.session_state and st.session_state["completed_syllabus"]:
-        completed = st.session_state["completed_syllabus"]
-
-        st.divider()
-        st.header("📋 Topics & Hours")
-
-        # Build one flat table across all units: Unit | Topic | Lecture Hours
-        #
-        # syllabus_processor.py's process_syllabus() rebuilds its output from
-        # our own skeleton, so every subtopic here is guaranteed to be a dict
-        # with "name" and a numeric "lecture_hours" (defaulting to 0.0 if
-        # Gemini's response couldn't be matched to that topic -- see the
-        # WARNING it prints in that case). The isinstance(sub, str) branch
-        # below is just a defensive fallback and shouldn't normally trigger.
-        rows = []
-        for unit_name, unit_data in completed.items():
-            subtopics = unit_data.get("Subtopics", []) if isinstance(unit_data, dict) else []
-            for sub in subtopics:
-                if isinstance(sub, str):
-                    topic_name, hours = sub, ""
-                else:
-                    topic_name = sub.get("name") or sub.get("Topic") or sub.get("topic") or ""
-                    hours = sub.get("lecture_hours", "")
-                rows.append({"Unit": unit_name, "Topic": topic_name, "Lecture Hours": hours})
-
-        topic_hours_df = pd.DataFrame(rows, columns=["Unit", "Topic", "Lecture Hours"])
-
-        col_a, col_b = st.columns([2, 1])
-
-        with col_a:
-            st.subheader("Topic-by-topic hours")
-            st.dataframe(
-                topic_hours_df,
-                use_container_width=True,
-                hide_index=True
-            )
-
-        with col_b:
-            unit_totals_df = (
-                topic_hours_df.groupby("Unit", sort=False)["Lecture Hours"]
-                .sum()
-                .reset_index()
-                .rename(columns={"Lecture Hours": "Total Hours"})
-            )
-
-            # Attach each unit's cap so over/under is visible at a glance.
-            unit_totals_df["Cap"] = unit_totals_df["Unit"].map(
-                lambda u: st.session_state.get(f"limit_{u}")
-            )
-
-            st.subheader("Total hours per unit")
-            st.dataframe(
-                unit_totals_df,
-                use_container_width=True,
-                hide_index=True
-            )
-            st.markdown(f"**Grand total: {topic_hours_df['Lecture Hours'].sum():g} hrs**")
-
-        st.divider()
-
-        # ------------------------------------
-        # Class-by-class schedule (1 class = 1 hr)
-        # ------------------------------------
-
-        st.header("🗓️ Class-by-Class Schedule")
-        st.caption(
-            "Each row is one 1-hour class. A topic appears in every "
-            "class its hours spill into — e.g. a 1.2 hr topic shows "
-            "up in two consecutive classes."
+        total = sum(unit_limits.values())
+        st.markdown(
+            f'<p class="sh-total">target total&nbsp; <b>{total:g} hrs</b> &nbsp;across {len(unit_names)} units</p>',
+            unsafe_allow_html=True,
         )
 
-        class_schedule_df = build_class_schedule(topic_hours_df)
+        generate_clicked = st.button("compile lesson plan \u2192", type="primary", key="generate_btn")
+    return unit_limits, generate_clicked
 
-        if class_schedule_df.empty:
-            st.info("No hours to schedule yet.")
-        else:
+
+# =============================================================================
+# PIPELINE
+# =============================================================================
+
+
+def run_pipeline(skeleton: dict, notes_files, unit_limits: dict):
+    tmp_pdf_paths = []
+    try:
+        with st.spinner(
+            f"Uploading {len(notes_files)} PDF(s) to Gemini and compiling the lesson plan\u2026 this can take a minute."
+        ):
+            for f in notes_files:
+                with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp_pdf:
+                    tmp_pdf.write(f.getvalue())
+                    tmp_pdf_paths.append(tmp_pdf.name)
+
+            data = process_syllabus(skeleton_json=skeleton, pdf_paths=tmp_pdf_paths, unit_limits=unit_limits)
+        return data, None
+
+    except Exception as e:
+        return None, str(e)
+
+    finally:
+        for p in tmp_pdf_paths:
+            if p and os.path.exists(p):
+                os.remove(p)
+
+
+def render_error(message: str) -> None:
+    st.markdown(
+        f'<div class="sh-error"><b>generation failed.</b> {html.escape(message)} '
+        f"Check your files and try again.</div>",
+        unsafe_allow_html=True,
+    )
+
+
+# =============================================================================
+# RENDER: STEP 3 — RESULTS
+# =============================================================================
+
+
+def render_metrics(topic_df: pd.DataFrame, unit_totals_df: pd.DataFrame) -> None:
+    n_units = unit_totals_df.shape[0]
+    n_topics = topic_df.shape[0]
+    total_hours = topic_df["Lecture Hours"].sum() if not topic_df.empty else 0
+
+    metrics = [("units", n_units), ("topics", n_topics), ("total hours", f"{total_hours:g}")]
+    cols = st.columns(3)
+    for col, (label, value) in zip(cols, metrics):
+        with col:
+            st.markdown(
+                f'<div class="sh-metric"><div class="sh-metric-label">{label}</div>'
+                f'<div class="sh-metric-value">{value}</div></div>',
+                unsafe_allow_html=True,
+            )
+
+
+def render_unit_breakdown(sections: list) -> None:
+    for section in sections:
+        total = sum(t["hours"] for t in section["topics"])
+        with st.expander(f"{section['heading']}  \u00b7  {len(section['topics'])} topics  \u00b7  {total:g} hrs"):
+            table_df = pd.DataFrame(
+                [{"Topic": t["name"], "Hours": t["hours"]} for t in section["topics"]]
+            )
             st.dataframe(
-                class_schedule_df,
-                use_container_width=True,
-                hide_index=True
+                table_df,
+                hide_index=True,
+                width="stretch",
+                column_config={
+                    "Topic": st.column_config.TextColumn("Topic"),
+                    "Hours": st.column_config.NumberColumn("Hours", format="%.1f h"),
+                },
             )
 
-            schedule_csv = class_schedule_df.to_csv(index=False)
-            st.download_button(
-                label="⬇️ Download Class Schedule (CSV)",
-                data=schedule_csv,
-                file_name="class_schedule.csv",
-                mime="text/csv"
-            )
+
+def render_schedule(topic_df: pd.DataFrame) -> pd.DataFrame:
+    st.markdown('<div class="sh-card-title">Class-by-class schedule</div>', unsafe_allow_html=True)
+    st.markdown(
+        '<p class="sh-hint">Each row is one 1-hour class. A topic appears in every class its hours '
+        "spill into — e.g. a 1.2 hr topic shows up in two consecutive classes.</p>",
+        unsafe_allow_html=True,
+    )
+    schedule_df = build_class_schedule(topic_df)
+    if schedule_df.empty:
+        st.markdown('<p class="sh-hint">No hours to schedule yet.</p>', unsafe_allow_html=True)
+    else:
+        st.dataframe(schedule_df, hide_index=True, width="stretch")
+        st.download_button(
+            "download schedule as CSV",
+            data=schedule_df.to_csv(index=False).encode("utf-8"),
+            file_name="class_schedule.csv",
+            mime="text/csv",
+            key="download_schedule_csv",
+        )
+    return schedule_df
+
+
+def render_results() -> None:
+    sections = st.session_state["sections"]
+    topic_df, unit_totals_df = build_hours_table(sections)
+
+    with st.container(border=True):
+        st.markdown('<div class="sh-card-title">Lesson plan output</div>', unsafe_allow_html=True)
+        render_metrics(topic_df, unit_totals_df)
+
+    with st.container(border=True):
+        st.markdown('<div class="sh-card-title">Topics by unit</div>', unsafe_allow_html=True)
+        render_unit_breakdown(sections)
+
+    with st.container(border=True):
+        render_schedule(topic_df)
+
+
+# =============================================================================
+# MAIN
+# =============================================================================
+
+
+def main() -> None:
+    render_sidebar()
+
+    st.markdown('<h1 class="sh-title">Turn a syllabus into a lesson plan</h1>', unsafe_allow_html=True)
+    st.markdown(
+        '<p class="sh-subtitle">Upload a syllabus (text or PDF) and its matching lecture notes. '
+        "We'll structure the topics, score their difficulty against the notes, "
+        "and allocate hours per unit.</p>",
+        unsafe_allow_html=True,
+    )
+
+    syllabus_input_type, syllabus_file, notes_files = render_upload_card()
+
+    if syllabus_file is not None and notes_files:
+        handle_upload(syllabus_input_type, syllabus_file, notes_files)
+    elif st.session_state["skeleton"] is not None:
+        reset_state()
+        st.rerun()
+
+    if st.session_state["error"]:
+        render_error(st.session_state["error"])
+
+    if st.session_state["skeleton"]:
+        unit_limits, generate_clicked = render_configure_card(st.session_state["skeleton"])
+        if generate_clicked:
+            data, err = run_pipeline(st.session_state["skeleton"], notes_files, unit_limits)
+            if err:
+                st.session_state["error"] = err
+            else:
+                st.session_state["full_json"] = data
+                st.session_state["sections"] = parse_json_sections(data)
+                st.session_state["error"] = None
+            st.rerun()
+
+    if st.session_state["full_json"]:
+        render_results()
+
+    st.markdown(
+        '<div class="sh-footer">Lesson Planner &middot; syllabus &rarr; lesson plan</div>',
+        unsafe_allow_html=True,
+    )
+
+
+if __name__ == "__main__":
+    main()

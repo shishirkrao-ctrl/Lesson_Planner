@@ -73,18 +73,8 @@ def generate_syllabus_json(syllabus_text: str) -> dict:
 
     final_output = {}
     for unit, topics in topic_dict.items():
-        # Use the same {"name", "difficulty", "lecture_hours"} dict shape
-        # that PD_Extractor.py produces for the PDF path. If this stays a
-        # flat list of strings, Gemini has no defined key to fill values
-        # onto and ends up inventing its own field name per run (e.g.
-        # "topic", "title", "Subtopic") -- Main.py only looks for a fixed
-        # set of keys, so topics under any other key silently disappear
-        # from the Topic/Hours table and the Class Schedule.
         final_output[unit] = {
-            "Subtopics": [
-                {"name": name, "difficulty": None, "lecture_hours": None}
-                for name in extract_topics(topics)
-            ]
+            "Subtopics": extract_topics(topics)
         }
 
     return final_output
