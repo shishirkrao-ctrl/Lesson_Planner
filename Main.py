@@ -18,7 +18,6 @@ from pathlib import Path
 
 import pandas as pd
 import streamlit as st
-
 # --- backend (unchanged) ---------------------------------------------------
 from Extracting.Extractor import generate_syllabus_json
 from Extracting.PD_Extractor import generate_syllabus_json_from_pdf
