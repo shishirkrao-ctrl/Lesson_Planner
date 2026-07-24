@@ -8,7 +8,6 @@ building, Gemini enrichment, hour scaling) is delegated to the untouched
 backend modules below. No pipeline logic lives in this file — only
 presentation, state, and layout.
 """
-
 import html
 import math
 import os
