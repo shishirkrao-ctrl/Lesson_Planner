@@ -3,9 +3,9 @@ Turning the backend's syllabus JSON into the DataFrames the UI renders:
 sections (unit -> topics), an hours table, and a flat class-by-class
 schedule. No Streamlit calls in this module — pure data shaping.
 """
-import math
-
 import pandas as pd
+
+from .timeline import pack_topics_into_classes
 
 
 def _topic_name(item) -> str:
@@ -78,39 +78,14 @@ def build_class_schedule(topic_hours_df: pd.DataFrame, minutes_per_class: float 
     """
     Lays every topic out on a single minute timeline back-to-back, in the
     order they appear in topic_hours_df, then slices that timeline into
-    "classes" of length `minutes_per_class`. A topic is listed in a class
-    whenever its [start, end) interval overlaps that class's interval, so a
-    topic that spills over a class boundary shows up in every class it
-    touches.
+    "classes" of length `minutes_per_class` (see timeline.py for the
+    overlap rule).
     """
-    minutes_per_class = float(minutes_per_class) if minutes_per_class else 60.0
-    if minutes_per_class <= 0:
-        minutes_per_class = 60.0
+    rows = topic_hours_df.to_dict("records")
+    class_topics, n_classes = pack_topics_into_classes(rows, minutes_per_class)
 
-    intervals = []
-    current_time = 0.0
-
-    for _, row in topic_hours_df.iterrows():
-        try:
-            minutes = float(row["Lecture Minutes"])
-        except (TypeError, ValueError):
-            minutes = 0.0
-        start = current_time
-        end = current_time + minutes
-        intervals.append({"Unit": row["Unit"], "Topic": row["Topic"], "start": start, "end": end})
-        current_time = end
-
-    total_classes = math.ceil(round(current_time / minutes_per_class, 6)) if current_time > 0 else 0
-
-    class_rows = []
-    for class_num in range(1, total_classes + 1):
-        class_start = (class_num - 1) * minutes_per_class
-        class_end = class_num * minutes_per_class
-        topics_in_class = [
-            iv["Topic"] for iv in intervals if iv["start"] < class_end and iv["end"] > class_start
-        ]
-        class_rows.append(
-            {"Class": class_num, "Topics": ", ".join(topics_in_class) if topics_in_class else "-"}
-        )
-
+    class_rows = [
+        {"Class": class_num, "Topics": topics}
+        for class_num, topics in enumerate(class_topics, start=1)
+    ]
     return pd.DataFrame(class_rows, columns=["Class", "Topics"])

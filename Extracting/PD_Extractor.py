@@ -1,15 +1,19 @@
-import pdfplumber
+"""
+PD_Extractor.py
+
+Step 1 of the PDF syllabus pipeline: turn a syllabus PDF into the same
+unfilled topic skeleton shape that Extractor.generate_syllabus_json()
+produces from a TXT file, i.e. {unit_name: {"Subtopics": [...]}}.
+"""
 import re
 
-
-
+import pdfplumber
 
 # ----------------------------------------------------
 # HELPER: Extract text lines along with their font size
-# (same logic as Generator2.py, used to detect headings)
 # ----------------------------------------------------
 
-def extract_lines_with_size(pdf_file):
+def extract_lines_with_size(pdf_file) -> list:
     """
     Reads the PDF character-by-character and groups characters into
     visual lines, keeping track of the font size used on each line.
@@ -43,10 +47,9 @@ def extract_lines_with_size(pdf_file):
 
 # ----------------------------------------------------
 # HELPER: Group lines into sections using font size
-# (same logic as Generator2.py)
 # ----------------------------------------------------
 
-def build_sections(lines, heading_size_threshold=12):
+def build_sections(lines: list, heading_size_threshold: float = 12) -> list:
     """
     Any line whose font size is >= heading_size_threshold is treated
     as a new heading (unit). All lines that follow are merged into
@@ -80,12 +83,10 @@ def build_sections(lines, heading_size_threshold=12):
 
 
 # ----------------------------------------------------
-# HELPER: Turn a syllabus PDF into the same skeleton shape
-# that generate_syllabus_json() produces from a TXT file,
-# i.e. {unit_name: {"Subtopics": [topic, topic, ...]}}
+# Entry point: PDF -> unfilled topic skeleton
 # ----------------------------------------------------
 
-def generate_syllabus_json_from_pdf(pdf_file):
+def generate_syllabus_json_from_pdf(pdf_file) -> dict:
     lines = extract_lines_with_size(pdf_file)
     sections = build_sections(lines)
 

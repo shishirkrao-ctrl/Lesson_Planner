@@ -3,54 +3,34 @@ Packing units/topics into numbered classes and slotting in ISA windows +
 buffer days. No Streamlit calls in this module — pure data shaping, used by
 results.py's render_schedule().
 """
-import math
+from datetime import date
 
 import pandas as pd
-from datetime import date
+
+from .timeline import pack_topics_into_classes
 
 
 def compute_unit_class_blocks(topic_hours_df: pd.DataFrame, minutes_per_class: float = 60.0) -> list:
     """
     Packs each unit's topics on its OWN fresh minute timeline (unlike
-    build_class_schedule, which runs one continuous timeline across all
-    units) so every unit starts on a clean class boundary. Topics within a
-    unit still blend across class boundaries as before.
+    data_helpers.build_class_schedule, which runs one continuous timeline
+    across all units) so every unit starts on a clean class boundary.
+    Topics within a unit still blend across class boundaries as before.
 
     Returns an ordered list of {"unit", "n_classes", "class_topics"} where
     class_topics is a list of topic-strings, one per class, for that unit.
     Assumes topic_hours_df's rows are grouped by unit (contiguous), which is
     how build_hours_table produces it.
     """
-    minutes_per_class = float(minutes_per_class) if minutes_per_class else 60.0
-    if minutes_per_class <= 0:
-        minutes_per_class = 60.0
-
     blocks = []
     current_unit = None
     current_rows = []
 
     def flush(unit_name, rows):
-        local_time = 0.0
-        intervals = []
-        for row in rows:
-            try:
-                minutes = float(row["Lecture Minutes"])
-            except (TypeError, ValueError):
-                minutes = 0.0
-            s = local_time
-            e = local_time + minutes
-            intervals.append((row["Topic"], s, e))
-            local_time = e
-        n_classes = math.ceil(round(local_time / minutes_per_class, 6)) if local_time > 0 else 0
-        class_topics = []
-        for j in range(1, n_classes + 1):
-            cstart = (j - 1) * minutes_per_class
-            cend = j * minutes_per_class
-            topics = [t for (t, s, e) in intervals if s < cend and e > cstart]
-            class_topics.append(", ".join(topics) if topics else "-")
+        class_topics, n_classes = pack_topics_into_classes(rows, minutes_per_class)
         blocks.append({"unit": unit_name, "n_classes": n_classes, "class_topics": class_topics})
 
-    for _, row in topic_hours_df.iterrows():
+    for row in topic_hours_df.to_dict("records"):
         if current_unit is None:
             current_unit, current_rows = row["Unit"], [row]
         elif row["Unit"] == current_unit:
