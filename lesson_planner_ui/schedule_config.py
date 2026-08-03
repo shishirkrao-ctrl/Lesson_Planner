@@ -1,15 +1,19 @@
-"""Step 3 — semester dates, ISA windows, and class load. Turns those inputs
-into the concrete list of teaching dates used later by results.py."""
-from datetime import date
+"""Step 3 — upload the institution's academic calendar PDF and turn it into
+the concrete list of teaching dates used later by results.py.
 
+No more manually typing semester start/end or ISA start dates: the calendar
+PDF's own grid (Week# / Month / Mon..Sat / # of working days / Activities)
+already contains everything we need, so we parse it directly. Saturdays and
+Sundays are always treated as non-working, and nothing after the calendar's
+"LWD" (Last Working Day) marker is counted, regardless of what the PDF shows
+after it (ESA, results, etc.).
+"""
 import streamlit as st
 
-from .calendar_utils import (
-    ISA_SPAN_DAYS,
-    compute_isa_end_date,
-    compute_public_holidays,
-    compute_teaching_dates,
-    isa_date_range,
+from .calendar_extract import (
+    CalendarParseError,
+    extract_working_days_from_pdf,
+    filter_teaching_weekdays,
 )
 
 
@@ -20,25 +24,22 @@ def render_schedule_card() -> None:
     with st.container(border=True):
         st.markdown('<div class="sh-card-title">Semester schedule details</div>', unsafe_allow_html=True)
         st.markdown(
-            '<p class="sh-hint">Tell us the semester dates and class load — we\'ll work out '
-            "public holidays automatically, and use them (plus your ISA start dates) to build a "
-            f"dated class-by-class schedule. Each ISA is assumed to run for {ISA_SPAN_DAYS} valid "
-            "working days (Mon-Sat, institution-wide — not just this course's class days) — if a "
-            "holiday falls inside that window, the ISA end date is pushed forward to skip it.</p>",
+            '<p class="sh-hint">Upload the academic calendar PDF and we\'ll read the semester '
+            "dates, holidays, and ISA windows straight from it — no dates to type in. "
+            "Saturdays and Sundays are always treated as non-teaching days, and nothing after the "
+            "calendar's Last Working Day (LWD) is counted.</p>",
             unsafe_allow_html=True,
         )
 
         defaults = existing or {}
 
+        calendar_file = st.file_uploader(
+            "Academic calendar PDF", type=["pdf"], key="calendar_pdf_uploader"
+        )
+
         with st.form("schedule_form", border=False):
             col1, col2 = st.columns(2)
             with col1:
-                sem_start = st.date_input(
-                    "Semester start date", value=defaults.get("sem_start", date.today())
-                )
-                isa1_start = st.date_input(
-                    "ISA 1 start date", value=defaults.get("isa1_start", date.today())
-                )
                 minutes_per_class = st.number_input(
                     "Minutes per class",
                     min_value=5.0,
@@ -46,16 +47,10 @@ def render_schedule_card() -> None:
                     value=float(defaults.get("minutes_per_class", 60.0)),
                 )
             with col2:
-                sem_end = st.date_input(
-                    "Semester end date", value=defaults.get("sem_end", date.today())
-                )
-                isa2_start = st.date_input(
-                    "ISA 2 start date", value=defaults.get("isa2_start", date.today())
-                )
                 classes_per_week = st.number_input(
-                    "Number of classes per week",
+                    "Number of classes per week (Mon-Fri only)",
                     min_value=1,
-                    max_value=7,
+                    max_value=5,
                     step=1,
                     value=int(defaults.get("classes_per_week", 5)),
                 )
@@ -74,37 +69,38 @@ def render_schedule_card() -> None:
             submitted = st.form_submit_button("Submit", type="primary")
 
         if submitted:
-            if sem_end < sem_start:
-                st.session_state["error"] = "semester end date can't be before the start date."
+            if calendar_file is None:
+                st.session_state["error"] = "upload the academic calendar PDF before submitting."
             else:
-                holiday_dates, holidays_ok = compute_public_holidays(sem_start, sem_end)
+                try:
+                    extracted = extract_working_days_from_pdf(calendar_file)
+                except CalendarParseError as e:
+                    st.session_state["error"] = f"couldn't read the academic calendar: {e}"
+                    extracted = None
+                except Exception as e:
+                    st.session_state["error"] = f"couldn't parse the calendar PDF: {e}"
+                    extracted = None
 
-                isa1_end = compute_isa_end_date(isa1_start, holiday_dates)
-                isa2_end = compute_isa_end_date(isa2_start, holiday_dates)
-
-                isa_blocked_dates = isa_date_range(isa1_start, isa1_end) + isa_date_range(
-                    isa2_start, isa2_end
-                )
-
-                teaching_dates = compute_teaching_dates(
-                    sem_start, sem_end, classes_per_week, holiday_dates, isa_blocked_dates
-                )
-                st.session_state["schedule_config"] = {
-                    "sem_start": sem_start,
-                    "sem_end": sem_end,
-                    "isa1_start": isa1_start,
-                    "isa1_end": isa1_end,
-                    "isa2_start": isa2_start,
-                    "isa2_end": isa2_end,
-                    "minutes_per_class": minutes_per_class,
-                    "classes_per_week": classes_per_week,
-                    "labs_per_week": int(labs_per_week) if has_lab else None,
-                    "holiday_dates": holiday_dates,
-                    "holidays_ok": holidays_ok,
-                    "isa_blocked_dates": isa_blocked_dates,
-                    "teaching_dates": teaching_dates,
-                }
-                st.session_state["error"] = None
+                if extracted is not None:
+                    teaching_dates = filter_teaching_weekdays(
+                        extracted["teaching_dates"], classes_per_week
+                    )
+                    st.session_state["schedule_config"] = {
+                        "sem_start": extracted["sem_start"],
+                        "sem_end": extracted["sem_end"],
+                        "lwd_date": extracted["lwd_date"],
+                        "isa1_start": extracted["isa1_start"],
+                        "isa1_end": extracted["isa1_end"],
+                        "isa2_start": extracted["isa2_start"],
+                        "isa2_end": extracted["isa2_end"],
+                        "minutes_per_class": minutes_per_class,
+                        "classes_per_week": classes_per_week,
+                        "labs_per_week": int(labs_per_week) if has_lab else None,
+                        "holiday_dates": extracted["holiday_dates"],
+                        "teaching_dates": teaching_dates,
+                        "calendar_warnings": extracted["warnings"],
+                    }
+                    st.session_state["error"] = None
             st.rerun()
 
         if existing:
@@ -118,9 +114,14 @@ def render_schedule_card() -> None:
                 unsafe_allow_html=True,
             )
             st.markdown(
-                f'<p class="sh-hint">ISA 1: <b>{existing["isa1_start"]}</b> &rarr; '
-                f'<b>{existing["isa1_end"]}</b> &nbsp;|&nbsp; '
-                f'ISA 2: <b>{existing["isa2_start"]}</b> &rarr; <b>{existing["isa2_end"]}</b></p>',
+                f'<p class="sh-hint">Semester: <b>{existing["sem_start"]}</b> &rarr; '
+                f'<b>{existing["sem_end"]}</b> (Last Working Day: <b>{existing.get("lwd_date") or "—"}</b>)</p>',
+                unsafe_allow_html=True,
+            )
+            st.markdown(
+                f'<p class="sh-hint">ISA 1: <b>{existing["isa1_start"] or "—"}</b> &rarr; '
+                f'<b>{existing["isa1_end"] or "—"}</b> &nbsp;|&nbsp; '
+                f'ISA 2: <b>{existing["isa2_start"] or "—"}</b> &rarr; <b>{existing["isa2_end"] or "—"}</b></p>',
                 unsafe_allow_html=True,
             )
             if has_lab and existing.get("labs_per_week") is not None:
@@ -128,3 +129,5 @@ def render_schedule_card() -> None:
                     f'<p class="sh-hint">Labs per week: <b>{existing["labs_per_week"]}</b></p>',
                     unsafe_allow_html=True,
                 )
+            for w in existing.get("calendar_warnings") or []:
+                st.markdown(f'<p class="sh-hint">&#9888; {w}</p>', unsafe_allow_html=True)
